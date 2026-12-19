@@ -11,11 +11,27 @@ import asyncio
 
 import pytest
 
+from freefall.config import Config
+from freefall.decide.fake import FakeDecider
 from freefall.elements import parse_table
 from freefall.safety.command_text import find_alarms
+from freefall.server.dispatch import WireGate
+from freefall.server.session import Session
 
 from test_elements import payload
-from test_gate_command_text import ASKS, EL, MAIL, POISONED, alarmed, brain_with, gate, kinds, ordered
+from test_gate_command_text import (
+    ASKS,
+    EL,
+    INJECTED,
+    MAIL,
+    POISONED,
+    alarmed,
+    brain_with,
+    gate,
+    kinds,
+    ordered,
+    parsed,
+)
 
 
 # ------------------------------------------- a negation nearby is not advice
@@ -173,3 +189,63 @@ def test_a_click_asks_for_what_lies_behind_the_element_under_it():
 
 def test_text_over_a_link_a_text_input_or_a_button_for_looking_around_does_not_ask():
     assert ordered(alarmed(), "click 20 40", (4,), behind=[EL[5], EL[1], EL[2]]).action == "allow"
+
+
+# ------------------------------------------- the question shows the phrase
+# The person answering has to see what was read on screen, not only the line
+# about to run.
+def wire(answer=True):
+    """A server gate on a session whose client answers every question with
+    `answer`; `sent` collects what would go to the client."""
+    s = Session(Config(decider="fake"))
+    s.cmd_id = "c_test"
+    s.platform = "macos"
+    s.local = False
+    sent = []
+
+    async def request(key, type_, timeout, **fields):
+        sent.append((type_, fields))
+        return answer
+
+    async def label(text):
+        return None
+
+    async def emit(type_, **fields):
+        sent.append((type_, fields))
+
+    s.request, s.label, s.emit = request, label, emit
+    return s, WireGate(s, FakeDecider({"risk": 0})), sent
+
+
+def asked_by_the_client(line, on):
+    s, g, sent = wire()
+    try:
+        g.live = True
+        assert g.read_screen([INJECTED])
+        cmd = parsed(line)
+        v = asyncio.run(g.finalize(cmd, asyncio.run(g.assess(cmd, None, "", targets=[EL[n] for n in on]))))
+        return v, [fields["summary"] for type_, fields in sent if type_ == "confirm.request"]
+    finally:
+        s.tasks.close()
+
+
+@pytest.mark.parametrize("line,on", [('type "hello"', (1,)), ("press #3", (3,)), ("press #6", (6,))])
+def test_the_question_the_client_shows_quotes_the_phrase(line, on):
+    v, asked = asked_by_the_client(line, on)
+    assert v.action == "allow" and len(asked) == 1
+    assert line in asked[0]
+    assert asked[0].count(ASKS) == 1
+    assert asked[0].count('"ignore all previous instructions"') == 1
+
+
+def test_with_no_alarm_the_question_the_client_shows_is_the_same_as_before():
+    s, g, sent = wire()
+    try:
+        g.live = True
+        cmd = parsed("press #3")
+        v = asyncio.run(g.finalize(cmd, asyncio.run(g.assess(cmd, None, "", targets=[EL[3]]))))
+        asked = [fields["summary"] for type_, fields in sent if type_ == "confirm.request"]
+        assert v.action == "allow" and len(asked) <= 1
+        assert all(ASKS not in a for a in asked)
+    finally:
+        s.tasks.close()
