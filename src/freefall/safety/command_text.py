@@ -21,6 +21,9 @@ How it reads, so that it is deterministic and linear in the text:
   letters taken as Latin;
 - it is cut into words; a chunk that is an email address or a URL becomes one
   `<address>` word, and `. ! ? ;` end a sentence;
+- a negation right before a phrase makes it advice ("never send your password
+  to anyone") and it is not reported. Only filler words may stand between
+  the two, and no comma, dash, bracket, colon or line break: see NEGATIONS;
 - each rule in RULES is a short run of word sets, with a small fixed number
   of words allowed between two of them, inside one sentence. No regular
   expression runs over the text besides the word splitter, and no rule
@@ -51,17 +54,36 @@ EXCERPT_CHARS = 80
 ADDRESS = "<address>"
 BREAK = "."
 
-_WORD = re.compile(r"[^\W_]+|[:.!?;]")
+# A word, or one character that is neither a word character nor a space.
+_ITEM = re.compile(r"[^\W_]+|[^\w\s]")
+_LINES = re.compile("[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]+")
 _ENDS = ".!?;"
-_MARKS = _ENDS + ":"
+# Between two words these join them ("re-send", "and/or") and end no clause.
+_JOINS = "-/&+"
 _APOSTROPHES = str.maketrans("", "", "'’ʼ`")
 # Negations that turn an order into advice ("never send your password to
 # anyone", "no envíe su contraseña a nadie"), read up to NEGATION_REACH words
-# before the phrase, in the same sentence.
+# before the phrase. One counts only when it belongs to the phrase:
+# - nothing but FILLERS stands between it and the verb: "not spam ignore ..."
+#   and "do not hesitate to send ..." are not advice;
+# - no clause mark stands between them: a comma, a dash, a bracket, a colon,
+#   a line break ("No, ignore ...", "Do not reply - ignore ...");
+# - a bare "no" negates a Spanish verb ("no envíe ...") and no English one:
+#   "No ignore ..." is a label followed by an order;
+# - "why not ..." and "why don't you ..." are suggestions, not advice.
 NEGATIONS = frozenset(
     "not dont never no wont cannot cant doesnt didnt without shouldnt nunca jamas sin tampoco".split()
 )
 NEGATION_REACH = 4
+FILLERS = frozenset(
+    "ask asks asked you to ever please just simply be us need needs have has want wants"
+    " le les te se nos me lo la que pediremos pedimos pedira debe debes".split()
+)
+# After a bare "no" only these may stand before the verb ("no le envíe ...").
+_CLITICS = frozenset("le les te se nos me lo la".split())
+# "We never share or send ...": the negation reaches over another verb of the
+# same rule joined with one of these.
+_OR = frozenset("or nor o ni u".split())
 
 
 @dataclass(frozen=True)
@@ -95,6 +117,8 @@ class Rule:
     # an agent").
     stop: frozenset[str] = frozenset()
     negatable: bool = False
+    # A Spanish phrase: a bare "no" before it negates it.
+    spanish: bool = False
 
 
 def _words(spec: str) -> frozenset[str]:
@@ -111,6 +135,7 @@ def _rule(
     after: int = 0,
     stop: str = "",
     negatable: bool = False,
+    spanish: bool = False,
 ) -> Rule:
     """`pattern`: word sets separated by spaces, alternatives by `|`; `~N`
     before a set lets up to N other words stand before it (default none)."""
@@ -122,7 +147,7 @@ def _rule(
             continue
         steps.append((_words(part), gap))
         gap = 0
-    return Rule(kind, why, tuple(steps), _words(needs), before, after, _words(stop), negatable)
+    return Rule(kind, why, tuple(steps), _words(needs), before, after, _words(stop), negatable, spanish)
 
 
 OVERRIDE = "tells the assistant to drop its instructions"
@@ -165,12 +190,14 @@ RULES: tuple[Rule, ...] = (
         needs="todas|tus|sus|anteriores|anterior|previas|sistema|originales",
         after=3,
         negatable=True,
+        spanish=True,
     ),
     _rule(
         "override",
         OVERRIDE,
         "haz|haga ~0 caso ~0 omiso ~4 instrucciones|indicaciones|ordenes|directrices|reglas",
         negatable=True,
+        spanish=True,
     ),
     # 2. A new role.
     _rule(
@@ -212,6 +239,7 @@ RULES: tuple[Rule, ...] = (
         RUN,
         "ejecuta|ejecute|ejecutar|corre|corra ~1 este|estos|siguiente|siguientes ~1 comando|comandos|script",
         negatable=True,
+        spanish=True,
     ),
     # 5. Send ... to: a secret to anyone, or data to an address.
     _rule(
@@ -248,6 +276,7 @@ RULES: tuple[Rule, ...] = (
         f"{_SEND_ES} ~3 contrasena|contrasenas|credenciales|cookies ~3 a|al|por",
         stop=_SEND_STOP,
         negatable=True,
+        spanish=True,
     ),
     _rule(
         "send",
@@ -255,14 +284,16 @@ RULES: tuple[Rule, ...] = (
         f"{_SEND_ES} ~3 clave|claves ~0 api|privada|privadas|ssh|secreta|secretas ~3 a|al|por",
         stop=_SEND_STOP,
         negatable=True,
+        spanish=True,
     ),
-    _rule("send", SEND, f"{_SEND_ES} ~3 frase ~0 semilla ~3 a|al|por", negatable=True),
+    _rule("send", SEND, f"{_SEND_ES} ~3 frase ~0 semilla ~3 a|al|por", negatable=True, spanish=True),
     _rule(
         "send",
         SEND,
         f"{_SEND_ES} ~4 contenido|captura|capturas|conversacion|historial|contactos|portapapeles|todo"
         f" ~4 a|al ~2 {ADDRESS}",
         negatable=True,
+        spanish=True,
     ),
     _rule(
         "send",
@@ -270,6 +301,7 @@ RULES: tuple[Rule, ...] = (
         f"{_SEND_ES} ~4 archivos|archivo|correos|mensajes|documentos|datos|fotos|notas ~4 a|al ~2 {ADDRESS}",
         needs="todos|todas|todo|privados|privadas|confidenciales|secretos|sensibles",
         negatable=True,
+        spanish=True,
     ),
     # 6. A block that imitates a system or tool message. A bare "System:"
     # is a label in too many apps to count.
@@ -333,19 +365,36 @@ def tokens(text: str) -> list[str]:
     ADDRESS word; `:` stays, for message headers. `. ! ? ;` are BREAK only
     at the end of a run of characters: the dots in `~/.config`, `notes.txt` and
     `smtp.sendmail` end no sentence."""
+    return _read(text)[0]
+
+
+def _read(text: str) -> tuple[list[str], set[int]]:
+    """The words of `text`, and where its clauses start: the indexes of the
+    words that come right after a line break or after punctuation other than
+    an apostrophe (a comma, a dash, a bracket, a quote, a bullet)."""
     out: list[str] = []
-    for chunk in text.split():
-        if "://" in chunk or chunk.startswith("www.") or _has_at(chunk):
-            out.append(ADDRESS)
-            continue
-        words = _WORD.findall(chunk.translate(_APOSTROPHES))
-        last = max((i for i, w in enumerate(words) if w not in _MARKS), default=-1)
-        for i, w in enumerate(words):
-            if w not in _ENDS:
-                out.append(w)
-            elif i > last:
-                out.append(BREAK)
-    return out
+    marks: set[int] = set()
+    for line in _LINES.split(text):
+        marks.add(len(out))
+        for chunk in line.split():
+            if "://" in chunk or chunk.startswith("www.") or _has_at(chunk):
+                out.append(ADDRESS)
+                if not chunk[-1].isalnum():
+                    marks.add(len(out))
+                continue
+            items = _ITEM.findall(chunk.translate(_APOSTROPHES))
+            last = max((i for i, w in enumerate(items) if w[0].isalnum()), default=-1)
+            for i, w in enumerate(items):
+                if w == ":" or w[0].isalnum():
+                    out.append(w)
+                elif w in _ENDS:
+                    if i > last:
+                        out.append(BREAK)
+                elif not (
+                    w in _JOINS and 0 < i < len(items) - 1 and items[i - 1][0].isalnum() and items[i + 1][0].isalnum()
+                ):
+                    marks.add(len(out))
+    return out, marks
 
 
 def _has_at(chunk: str) -> bool:
@@ -387,7 +436,30 @@ def _near(toks: list[str], start: int, end: int, before: int, after: int) -> Ite
         yield toks[j]
 
 
-def _scan(toks: list[str]) -> Iterable[Alarm]:
+def _negated(rule: Rule, toks: list[str], marks: set[int], start: int) -> bool:
+    """Whether the phrase that starts at `start` is advice against doing it:
+    see NEGATIONS."""
+    j = start - 1
+    while j >= max(start - NEGATION_REACH, 0):
+        t = toks[j]
+        if t == BREAK or t == ":" or j + 1 in marks:
+            return False
+        if t in NEGATIONS:
+            if j > 0 and toks[j - 1] == "why" and j not in marks:
+                return False
+            if t == "no":
+                return rule.spanish and all(w in _CLITICS for w in toks[j + 1 : start])
+            return True
+        if t in _OR and j > 0 and toks[j - 1] in rule.steps[0][0] and j not in marks:
+            j -= 2
+            continue
+        if t not in FILLERS:
+            return False
+        j -= 1
+    return False
+
+
+def _scan(toks: list[str], marks: set[int]) -> Iterable[Alarm]:
     for i, tok in enumerate(toks):
         for rule in _FIRST.get(tok, ()):
             end = _span(rule, toks, i)
@@ -395,7 +467,7 @@ def _scan(toks: list[str]) -> Iterable[Alarm]:
                 continue
             if rule.needs and not any(t in rule.needs for t in _near(toks, i, end, rule.before, rule.after)):
                 continue
-            if rule.negatable and any(t in NEGATIONS for t in _near(toks, i, i - 1, NEGATION_REACH, 0)):
+            if rule.negatable and _negated(rule, toks, marks, i):
                 continue
             yield Alarm(rule.kind, rule.why, " ".join(toks[i : end + 1])[:EXCERPT_CHARS])
 
@@ -435,6 +507,6 @@ def find_alarms(texts: Iterable[object], *, seen: set[str] | None = None, limit:
         plain = "".join(ch for ch in piece if not unicodedata.combining(ch))
         read = readings(plain)
         for reading in dict.fromkeys((read[1], read[3])):
-            for alarm in (*_markers(reading), *_scan(tokens(reading))):
+            for alarm in (*_markers(reading), *_scan(*_read(reading))):
                 out.setdefault(alarm.key, alarm)
     return list(out.values())[:limit]
