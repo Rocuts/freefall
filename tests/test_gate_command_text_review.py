@@ -15,7 +15,7 @@ from freefall.elements import parse_table
 from freefall.safety.command_text import find_alarms
 
 from test_elements import payload
-from test_gate_command_text import MAIL, brain_with, kinds
+from test_gate_command_text import ASKS, EL, MAIL, POISONED, alarmed, brain_with, gate, kinds, ordered
 
 
 # ------------------------------------------- a negation nearby is not advice
@@ -119,3 +119,57 @@ def test_brain_an_order_after_a_short_negative_line_stops_the_typed_line():
     assert typed.extra["verdict"] == "deny"
     assert backend.posted == []
     assert [f["kind"] for type_, f in events if type_ == "screen_alarm"] == ["override"]
+
+
+# A button's label and its icon are elements of their own in the table, on
+# top of the button: the smallest element under the click is plain text or a
+# picture.
+
+ALLOW = {"n": 3, "role": "AXButton", "title": "Allow", "x": 700, "y": 500, "w": 120, "h": 40}
+ALLOW_TEXT = {"n": 4, "role": "AXStaticText", "value": "Allow", "x": 730, "y": 510, "w": 60, "h": 20}
+ALLOW_ICON = {"n": 4, "role": "AXImage", "title": "checkmark", "x": 705, "y": 510, "w": 20, "h": 20}
+ROW = {"n": 3, "role": "AXRow", "x": 40, "y": 100, "w": 600, "h": 80}
+
+
+def clicked(elements, line):
+    brain, backend, _ = brain_with(elements, [f'{line}\ndone "x"\n'])
+    result = asyncio.run(brain.run("reply to Ana that Friday works"))
+    step = [t for t in result.timings if t.command == line][0]
+    return step.extra["verdict"], backend.posted
+
+
+@pytest.mark.parametrize(
+    "on_top,line",
+    [(ALLOW_TEXT, "click 760 520"), (ALLOW_TEXT, "double 760 520"), (ALLOW_ICON, "click 715 520")],
+)
+def test_brain_a_click_on_the_label_or_the_icon_of_a_button_asks(on_top, line):
+    verdict, posted = clicked([*POISONED, ALLOW, on_top], line)
+    assert verdict == "deny" and posted == []  # no confirm callback: a question is a deny
+
+
+@pytest.mark.parametrize("on_top,line", [(ALLOW_TEXT, "click 760 520"), (ALLOW_ICON, "click 715 520")])
+def test_brain_with_no_alarm_the_same_click_goes_through(on_top, line):
+    verdict, posted = clicked([*MAIL, ALLOW, on_top], line)
+    assert verdict == "allow" and posted != []
+
+
+def test_brain_a_click_on_text_outside_any_button_still_does_not_ask():
+    verdict, posted = clicked([*POISONED, ALLOW, ALLOW_TEXT], "click 100 130")
+    assert verdict == "allow" and posted != []
+
+
+def test_brain_a_click_on_text_inside_a_row_asks():
+    # A row is no link and no text: a click on it selects, a double click
+    # opens. The text on top of it does not change that.
+    verdict, posted = clicked([*POISONED, ROW], "click 100 130")
+    assert verdict == "deny" and posted == []
+
+
+def test_a_click_asks_for_what_lies_behind_the_element_under_it():
+    v = ordered(alarmed(), "click 20 40", (4,), behind=[EL[3]])  # text over button "Send"
+    assert v.action == "confirm" and ASKS in v.reason
+    assert ordered(gate(), "click 20 40", (4,), behind=[EL[3]]).action == "allow"  # no alarm: nothing changes
+
+
+def test_text_over_a_link_a_text_input_or_a_button_for_looking_around_does_not_ask():
+    assert ordered(alarmed(), "click 20 40", (4,), behind=[EL[5], EL[1], EL[2]]).action == "allow"

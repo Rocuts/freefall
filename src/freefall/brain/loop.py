@@ -859,17 +859,22 @@ class Brain:
         if line not in self.feedback:
             self.feedback.append(line)
 
-    def _hit(self, x: int, y: int) -> dict | None:
-        """The smallest element of this turn's table under a point, or None."""
+    def _hits(self, x: int, y: int) -> list[dict]:
+        """The elements of this turn's table under a point, smallest first."""
         table = self.table
         if table is None:
-            return None
+            return []
         hits = [
             (el["w"] * el["h"], n, el)
             for n, el in table.elements.items()
             if el["x"] <= x < el["x"] + el["w"] and el["y"] <= y < el["y"] + el["h"]
         ]
-        return min(hits, key=lambda h: (h[0], h[1]))[2] if hits else None
+        return [h[2] for h in sorted(hits, key=lambda h: (h[0], h[1]))]
+
+    def _hit(self, x: int, y: int) -> dict | None:
+        """The smallest element of this turn's table under a point, or None."""
+        hits = self._hits(x, y)
+        return hits[0] if hits else None
 
     def _under(self, cmd: Command) -> str:
         """For a pixel click, the smallest element of this turn's table under
@@ -916,6 +921,9 @@ class Brain:
           released.
         - press or hold of Space or Return, and typing a space or line break:
           the focused element (`_focused`).
+        behind (click / double): the other table elements under the point,
+        larger than the target. A button's label and its icon are elements of
+        their own on top of it.
         held: keys a `hold` line before this one keeps down, so `hold cmd`
         then `press return` is checked as Cmd+Return.
         app: the bundle id of the app keys went to when the turn began
@@ -926,9 +934,12 @@ class Brain:
         held = frozenset(self._planned_held)
         app, focus_before = self._plan_app, self._focus
         out: list[dict | None] = []
+        behind: list[dict] = []
         focus_key = (v == "press" and bool(set(a["keys"]) & FOCUS_KEYS)) or (v == "hold" and a.get("key") in FOCUS_KEYS)
         if v in ("click", "double") and "x" in a:
-            out.append(self._hit(a["x"], a["y"]))
+            hits = self._hits(a["x"], a["y"])
+            out.append(hits[0] if hits else None)
+            behind = hits[1:]
         elif v == "drag":
             out.append(self._hit(a["x2"], a["y2"]))
         elif (
@@ -980,7 +991,7 @@ class Brain:
             hit = None
         if not keeps_app(cmd, hit, focus_before, held, self.clicks_keep_app()):
             self._plan_app = None
-        return {"targets": targets, "held": held, "app": app}
+        return {"targets": targets, "held": held, "app": app, "behind": behind}
 
     async def _let_go_before_exit(self, why: str) -> None:
         """A run is ending (done, early done, max turns, timeout, an

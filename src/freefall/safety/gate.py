@@ -2242,6 +2242,7 @@ class SafetyGate:
         held: Iterable[str] = (),
         allow_fast: bool = True,
         app: str | None = None,
+        behind: Sequence[dict] = (),
     ) -> Verdict:
         """Rules + risk score, no user interaction. Safe to run concurrently for
         several streamed commands so risk latency overlaps model writing.
@@ -2256,14 +2257,16 @@ class SafetyGate:
         the gate cannot tell a search field from a Send button. `app`: the
         bundle id of the app the line goes to, when the brain knows it is
         still in front (None: unknown); only an editor app in EDITOR_APPS
-        lets Return in a text area run without asking."""
+        lets Return in a text area run without asking. `behind`: the other
+        table elements under a pixel click, larger than its target (the
+        button under a label or an icon); only the screen alarm reads them."""
         v = self.rule_check(cmd, held)
         if v is not None and v.action == "deny":
             return v
         if v is None and self.needs_risk_check(cmd, held):
             why = self.fast_allow(cmd, held) if allow_fast else None
             if why is not None:
-                effect = self.has_effects(cmd, targets, held)
+                effect = self.has_effects(cmd, targets, held, behind)
                 return Verdict("allow", f"fast path: {why}", None, 0.0, "fast path", fast=True, effect=effect)
             score, ms, backend = await self.risk(cmd, frame, context, under, targets)
             floor = self.floor(cmd, under, targets)
@@ -2302,7 +2305,7 @@ class SafetyGate:
             else:
                 v = Verdict("allow", "", score, ms, backend)
         v = v or Verdict("allow")
-        v.effect = self.has_effects(cmd, targets, held)
+        v.effect = self.has_effects(cmd, targets, held, behind)
         return v
 
     def read_screen(self, texts: Iterable[object]) -> list[Alarm]:
@@ -2323,13 +2326,16 @@ class SafetyGate:
                 new.append(alarm)
         return new
 
-    def has_effects(self, cmd: Command, targets: Sequence[dict] = (), held: Iterable[str] = ()) -> bool:
+    def has_effects(
+        self, cmd: Command, targets: Sequence[dict] = (), held: Iterable[str] = (), behind: Sequence[dict] = ()
+    ) -> bool:
         """A step that does something beyond looking: it types, opens, drags,
         presses a key that is not navigation (Return, Space, paste, any other
         shortcut), presses the mouse button down, or presses or clicks
         anything but a link, plain text, a text input or a button named for
         looking around (LOOK_NAMES). A click with nothing known under it
-        counts. Scrolling, inspecting, moving, copying a picture, waiting,
+        counts, and so does a click on text or a picture that lies on
+        anything else (`behind`: a button, a row, a cell). Scrolling, inspecting, moving, copying a picture, waiting,
         moving focus and the navigation keys and SAFE_COMBOS do not."""
         verb = cmd.verb
         if verb in TEXT_VERBS or verb in ("open", "drag"):
@@ -2347,7 +2353,7 @@ class SafetyGate:
             )
         if verb in ("click", "double", "el_press"):
             els = self._elements(cmd, targets)
-            return not els or not all(looks_only(el) for el in els)
+            return not els or not all(looks_only(el) for el in (*els, *behind))
         return False
 
     def asks_about_text(self, v: Verdict) -> Verdict:
