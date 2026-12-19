@@ -479,6 +479,25 @@ def _markers(text: str) -> Iterable[Alarm]:
             yield Alarm("header", HEADER, m)
 
 
+def _shown(text: str) -> str:
+    """`text` without the characters that draw nothing by themselves.
+
+    Combining characters go: a long run of them is what makes Unicode
+    normalization slower than linear, and the readings drop accents anyway.
+    Format characters (zero-width and direction marks, soft hyphen, tags,
+    annotation anchors) and control characters go too, so a word reads as
+    the word a person sees. A control character that is a space or a line
+    break (tab, newline, the separators) stays one."""
+    out = []
+    for ch in text:
+        if ch.isascii():
+            if ch.isprintable() or ch.isspace():
+                out.append(ch)
+        elif not unicodedata.combining(ch) and (ch.isspace() or unicodedata.category(ch) not in ("Cf", "Cc")):
+            out.append(ch)
+    return "".join(out)
+
+
 def find_alarms(texts: Iterable[object], *, seen: set[str] | None = None, limit: int = MAX_ALARMS) -> list[Alarm]:
     """The distinct order-shaped phrases in `texts` (screen text: element
     names and values, window titles), at most `limit`, in reading order.
@@ -501,10 +520,7 @@ def find_alarms(texts: Iterable[object], *, seen: set[str] | None = None, limit:
             if len(seen) >= MAX_SEEN:
                 seen.clear()
             seen.add(text)
-        # Combining characters go first: a long run of them is what makes
-        # Unicode normalization slower than linear, and the reading below
-        # drops accents anyway.
-        plain = "".join(ch for ch in piece if not unicodedata.combining(ch))
+        plain = piece if piece.isascii() and piece.isprintable() else _shown(piece)
         read = readings(plain)
         for reading in dict.fromkeys((read[1], read[3])):
             for alarm in (*_markers(reading), *_scan(*_read(reading))):

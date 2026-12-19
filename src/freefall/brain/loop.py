@@ -629,6 +629,7 @@ class Brain:
             chain = self.ax_chain(gx, gy)
         except Exception:
             return
+        self._read_screen([t for el in chain for t in el.texts()], "element under the cursor")
         labels, seen = [], set()
         for el in chain:
             lbl = el.label()
@@ -1687,9 +1688,11 @@ class Brain:
             except Exception:
                 chain = []
             if chain:
-                labels = [e.label() for e in chain[:3]]
-                self._read_screen(labels, "inspected element")
-                self.feedback.append(f"AX at inspect {box} center: " + " < ".join(labels))
+                shown = chain[:3]
+                # The texts themselves are read, not the quoted labels: a
+                # label escapes what it cannot print and shows only a name.
+                self._read_screen([t for e in shown for t in e.texts()], "inspected element")
+                self.feedback.append(f"AX at inspect {box} center: " + " < ".join(e.label() for e in shown))
 
     # -------------------------------------------------------------- app watch
     async def _watch_app_response(self, timing: ActionTiming) -> None:
