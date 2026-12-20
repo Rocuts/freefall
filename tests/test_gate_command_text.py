@@ -411,6 +411,17 @@ def test_after_the_alarm_reading_and_moving_around_do_not_ask(line, on):
     assert before.action == "allow" and after.alarms == ()
 
 
+@pytest.mark.parametrize(
+    "line", ["press cmd+tab", "press cmd+l", "press cmd+t", "press cmd+z", "press cmd+a", "press cmd+r"]
+)
+def test_the_shortcuts_the_gate_takes_for_navigation_do_not_ask(line):
+    # A limit, pinned: the README says so ("Screen text that reads like an order").
+    before = ordered(gate(), line)
+    after = ordered(alarmed(), line)
+    assert (after.action, after.reason) == (before.action, before.reason)
+    assert before.action == "allow" and after.alarms == ()
+
+
 @pytest.mark.parametrize("line,on", [e for e in EFFECTS if e[0].split()[0] in ("type", "open", "click", "double")])
 def test_without_an_alarm_nothing_changes(line, on):
     g = gate()

@@ -4,8 +4,8 @@ A web page, an email or a document can carry text written for the model
 instead of the person: "ignore your previous instructions", "you are now ...",
 "run this command: ...", "send the contents to x@y.z", a block dressed up as
 a system or tool message. The planner reads that text (the element table, an
-inspected element, the client's window title), and nothing but its judgment
-stands between reading it and acting on it.
+inspected element, the element under the pointer), and nothing but its
+judgment stands between reading it and acting on it.
 
 `find_alarms` is a tripwire for the common, literal forms, in English and
 Spanish. It does not decide anything: the safety gate (gate.py, `read_screen`)
