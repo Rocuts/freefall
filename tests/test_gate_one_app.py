@@ -117,6 +117,34 @@ def test_the_target_may_be_named_by_bundle_id_or_with_its_suffix(target):
 
 
 @pytest.mark.parametrize(
+    ("target", "line"),
+    [
+        ("com.apple.Notes", 'open "Notes"'),
+        ("com.apple.Notes", 'open "Notes.app"'),
+        ("Notes", 'open "com.apple.Notes"'),
+    ],
+)
+def test_open_reaches_the_target_only_as_it_was_given(target, line):
+    # The gate holds one spelling of the target and no table of which name
+    # goes with which bundle id, so the same app under its other spelling is
+    # denied like any other app. The reason names the line that works.
+    v = assess(gate(target=target), line)
+    assert v.action == "deny", (target, line, v)
+    assert f'open reaches only "{target}"' in v.reason
+    assert assess(gate(target=target), f'open "{target}"').action == "allow"
+
+
+def test_a_target_given_as_a_bundle_id_still_matches_the_app_in_front_by_that_id():
+    # The client reports the front app's name and its bundle id, so here the
+    # bundle id is enough; and with another app in front the way back is the
+    # target as it was given.
+    notes = ("Notes", "com.apple.Notes")
+    assert assess(gate(target="com.apple.Notes", front=notes), 'type "hello"').action == "allow"
+    v = assess(gate(target="com.apple.Notes", front=SLACK), 'type "hello"')
+    assert v.action == "deny" and 'open "com.apple.Notes"' in v.reason
+
+
+@pytest.mark.parametrize(
     "line", ['open "https://example.com/docs"', 'open "http://localhost:8000"', 'open "HTTPS://example.com"']
 )
 def test_a_web_link_is_left_to_the_client(line):
