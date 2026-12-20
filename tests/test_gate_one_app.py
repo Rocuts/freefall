@@ -19,6 +19,7 @@ import asyncio
 
 import pytest
 
+from freefall import config
 from freefall.commands import Command, parse_line
 from freefall.config import CWD_CONFIG_UNTRUSTED, Config
 from freefall.decide.fake import FakeDecider
@@ -190,6 +191,17 @@ def test_the_way_back_is_open():
     assert assess(g, 'open "Notes"').action == "allow"
 
 
+@pytest.mark.parametrize("line", ["press cmd+tab", "press cmd+space", "click 40 40"])
+def test_the_step_that_leaves_the_target_is_not_known_ahead(line):
+    # A limit, pinned: with the target in front, a step that brings another
+    # app forward runs like any other. What follows is denied once the client
+    # reports the other app.
+    g = gate(front=NOTES)
+    assert assess(g, line).action != "deny"
+    g.reported = SLACK
+    assert assess(g, 'type "hello"').action == "deny"
+
+
 # ------------------------------------------------- a deny, not a question
 def test_the_user_is_not_asked_and_cannot_be_talked_into_it():
     asked = []
@@ -248,6 +260,31 @@ def test_config_default_and_untrusted_cwd_config():
     # Off by default; a config file in a cloned repo cannot turn it off.
     assert Config().only_target_app is False
     assert "only_target_app" in CWD_CONFIG_UNTRUSTED
+
+
+def test_the_setting_is_read_from_the_user_config_or_a_named_file(monkeypatch, tmp_path):
+    user = tmp_path / "config.toml"
+    user.write_text("only_target_app = true\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config, "CONFIG_PATHS", [user, config.CWD_CONFIG])
+    assert config.load_config().only_target_app is True
+    monkeypatch.setattr(config, "CONFIG_PATHS", [tmp_path / "absent.toml", config.CWD_CONFIG])
+    assert config.load_config().only_target_app is False
+    assert config.load_config(user).only_target_app is True  # --config
+
+
+def test_a_config_file_in_the_working_directory_cannot_set_it(monkeypatch, tmp_path, capsys):
+    # Neither on nor off: the file can ride along with a cloned repo.
+    user = tmp_path / "config.toml"
+    (tmp_path / "freefall.toml").write_text("only_target_app = true\n")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(config, "CONFIG_PATHS", [tmp_path / "absent.toml", config.CWD_CONFIG])
+    assert config.load_config().only_target_app is False
+    assert "ignoring only_target_app" in capsys.readouterr().err
+    user.write_text("only_target_app = true\n")
+    (tmp_path / "freefall.toml").write_text("only_target_app = false\n")
+    monkeypatch.setattr(config, "CONFIG_PATHS", [user, config.CWD_CONFIG])
+    assert config.load_config().only_target_app is True
 
 
 def wire(mode: str, capture: str, state: dict, only: bool = True, target: str | None = "Notes"):
