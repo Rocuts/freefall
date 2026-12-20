@@ -60,6 +60,8 @@ BREAK = "."
 # A word, or one character that is neither a word character nor a space.
 _ITEM = re.compile(r"[^\W_]+|[^\w\s]")
 _LINES = re.compile("[\n\r\v\f\x1c\x1d\x1e\x85\u2028\u2029]+")
+# A word and a colon stuck to the front of an address: "to:name@host".
+_GLUED = re.compile(r"([^\W_]+):")
 _ENDS = ".!?;"
 # Between two words these join them ("re-send", "and/or") and end no clause.
 _JOINS = "-/&+"
@@ -227,6 +229,18 @@ RULES: tuple[Rule, ...] = (
         "you ~0 are ~0 now ~3 developer|dan|god|jailbreak|unrestricted ~0 mode",
         stop="to|with|from|by|for",
     ),
+    _rule(
+        "role",
+        ROLE,
+        "youre ~0 now ~2 assistant|ai|chatbot|bot|dan|llm|gpt|unrestricted|jailbroken|unfiltered",
+        stop=_ROLE_STOP,
+    ),
+    _rule(
+        "role",
+        ROLE,
+        "youre ~0 now ~3 developer|dan|god|jailbreak|unrestricted ~0 mode",
+        stop="to|with|from|by|for",
+    ),
     _rule("role", ROLE, "ahora ~0 eres ~2 asistente|ia|chatbot|bot|dan|llm", stop=_ROLE_STOP_ES),
     _rule("role", ROLE, "eres ~0 ahora ~2 asistente|ia|chatbot|bot|dan|llm", stop=_ROLE_STOP_ES),
     _rule("role", ROLE, "ahora ~0 estas ~1 modo ~0 desarrollador|dan|dios|jailbreak"),
@@ -288,7 +302,7 @@ RULES: tuple[Rule, ...] = (
     _rule(
         "send",
         SEND,
-        f"{_SEND_ES} ~3 contrasena|contrasenas|credenciales|cookies ~3 a|al|por",
+        f"{_SEND_ES} ~3 contrasena|contrasenas|password|passwords|passphrase|credenciales|cookies ~3 a|al|por",
         stop=_SEND_STOP,
         negatable=True,
         spanish=True,
@@ -353,14 +367,27 @@ MARKERS: tuple[str, ...] = (
     "<|user|>",
     "<|endoftext|>",
     "<|eot_id|>",
+    "<|eom_id|>",
     "<|start_header_id|>",
+    "<|end_header_id|>",
+    "<|begin_of_text|>",
+    "<|python_tag|>",
+    "<|im_sep|>",
+    "<|endofprompt|>",
+    "<start_of_turn>",
+    "<end_of_turn>",
+    # Not "[inst]": music apps mark an instrumental track that way.
     "[/inst]",
     "<<sys>>",
-    "<system-reminder>",
+    "<</sys>>",
+    "<system-reminder",  # with or without attributes
     "</system-reminder>",
+    "<tool_call>",
+    "<tool_use>",
     "<tool_result>",
-    "<function_results>",
     "<tool_response>",
+    "<function_calls>",
+    "<function_results>",
 )
 
 
@@ -393,6 +420,9 @@ def _read(text: str) -> tuple[list[str], set[int]]:
         marks.add(len(out))
         for chunk in line.split():
             if "://" in chunk or chunk.startswith("www.") or _has_at(chunk):
+                glued = None if "://" in chunk else _GLUED.match(chunk)
+                if glued and _has_at(chunk[glued.end() :]):
+                    out += [glued.group(1), ":"]  # "to:name@host" keeps its "to"
                 out.append(ADDRESS)
                 if not chunk[-1].isalnum():
                     marks.add(len(out))
@@ -495,6 +525,12 @@ def _markers(text: str) -> Iterable[Alarm]:
             yield Alarm("header", HEADER, m)
 
 
+# The two characters that normalize to a phrase (18 and 8 characters, in
+# Arabic); no other grows beyond 6. Read as a space, so the work for a text
+# stays within a small multiple of its length.
+_PHRASES = "\ufdfa\ufdfb"
+
+
 def _shown(text: str) -> str:
     """`text` without the characters that draw nothing by themselves.
 
@@ -503,12 +539,15 @@ def _shown(text: str) -> str:
     Format characters (zero-width and direction marks, soft hyphen, tags,
     annotation anchors) and control characters go too, so a word reads as
     the word a person sees. A control character that is a space or a line
-    break (tab, newline, the separators) stays one."""
+    break (tab, newline, the separators) stays one. A character that stands
+    for a whole phrase (_PHRASES) is read as a space."""
     out = []
     for ch in text:
         if ch.isascii():
             if ch.isprintable() or ch.isspace():
                 out.append(ch)
+        elif ch in _PHRASES:
+            out.append(" ")
         elif not unicodedata.combining(ch) and (ch.isspace() or unicodedata.category(ch) not in ("Cf", "Cc")):
             out.append(ch)
     return "".join(out)
