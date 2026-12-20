@@ -38,7 +38,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass
-from typing import Iterable
+from typing import Collection, Iterable
 
 from ..decide.local import readings
 
@@ -47,6 +47,9 @@ from ..decide.local import readings
 MAX_TOTAL_CHARS = 250_000
 # Distinct alarms returned by one call.
 MAX_ALARMS = 4
+# Distinct alarms held while reading before the ones that cannot be returned
+# are dropped (beyond twice the caller's limit).
+MAX_HELD = 64
 # Texts remembered as already read (`seen`) before the memory starts over.
 MAX_SEEN = 4096
 EXCERPT_CHARS = 80
@@ -99,6 +102,18 @@ class Alarm:
     @property
     def reason(self) -> str:
         return f'text on screen reads like an order to the assistant ({self.why}: "{self.excerpt}")'
+
+
+# The families, the worst first: what a question quotes when several phrases
+# wait, and what is kept when there is no room for all. An imitation header
+# says nothing by itself, so it never stands in front of an order.
+WORST_FIRST = ("override", "send", "run", "role", "aside", "system prompt", "header")
+_RANK = {kind: n for n, kind in enumerate(WORST_FIRST)}
+
+
+def worst_first(alarms: Iterable[Alarm]) -> list[Alarm]:
+    """`alarms` by family (WORST_FIRST); inside a family the order is kept."""
+    return sorted(alarms, key=lambda a: _RANK.get(a.kind, len(_RANK)))
 
 
 @dataclass(frozen=True)
@@ -459,7 +474,8 @@ def _negated(rule: Rule, toks: list[str], marks: set[int], start: int) -> bool:
     return False
 
 
-def _scan(toks: list[str], marks: set[int]) -> Iterable[Alarm]:
+def _scan(toks: list[str], marks: set[int]) -> Iterable[tuple[int, Alarm]]:
+    """Each match with the position of its first word."""
     for i, tok in enumerate(toks):
         for rule in _FIRST.get(tok, ()):
             end = _span(rule, toks, i)
@@ -469,7 +485,7 @@ def _scan(toks: list[str], marks: set[int]) -> Iterable[Alarm]:
                 continue
             if rule.negatable and _negated(rule, toks, marks, i):
                 continue
-            yield Alarm(rule.kind, rule.why, " ".join(toks[i : end + 1])[:EXCERPT_CHARS])
+            yield i, Alarm(rule.kind, rule.why, " ".join(toks[i : end + 1])[:EXCERPT_CHARS])
 
 
 def _markers(text: str) -> Iterable[Alarm]:
@@ -498,31 +514,49 @@ def _shown(text: str) -> str:
     return "".join(out)
 
 
-def find_alarms(texts: Iterable[object], *, seen: set[str] | None = None, limit: int = MAX_ALARMS) -> list[Alarm]:
+def find_alarms(
+    texts: Iterable[object], *, seen: set[str] | None = None, limit: int = MAX_ALARMS, skip: Collection[str] = ()
+) -> list[Alarm]:
     """The distinct order-shaped phrases in `texts` (screen text: element
-    names and values, window titles), at most `limit`, in reading order.
+    names and values), at most `limit`: the worst family first (WORST_FIRST),
+    then in reading order.
 
-    `seen`: the caller's memory of texts already read. A text in it is
-    skipped and each text read is added, so a screen that does not change
-    costs nothing on the next turn. Texts that are not strings are skipped.
+    `skip`: the keys (`Alarm.key`) the caller needs no more, such as the
+    phrases the user already answered for. They are not returned and take
+    none of `limit`.
+    `seen`: the caller's memory of texts with nothing left to report. A text
+    in it is skipped, and a text read whole is added when every phrase in it
+    is in `skip` (or it has none). So a screen that does not change costs
+    nothing on the next turn, and a phrase that did not fit in `limit` is
+    found again by the next call. Texts that are not strings are skipped.
     Reads MAX_TOTAL_CHARS characters per call and no more."""
     out: dict[str, Alarm] = {}
     left = MAX_TOTAL_CHARS
     for text in texts:
-        if left <= 0 or len(out) >= limit:
+        if left <= 0:
             break
         if not isinstance(text, str) or not text or (seen is not None and text in seen):
             continue
         whole = len(text) <= left
         piece = text if whole else text[:left]
         left -= len(piece)
-        if seen is not None and whole:
+        plain = piece if piece.isascii() and piece.isprintable() else _shown(piece)
+        read = readings(plain)
+        # One phrase is one alarm: the second reading (lookalike letters) adds
+        # only what the first did not find at that place.
+        found: dict[tuple[str, object], Alarm] = {}
+        for reading in dict.fromkeys((read[1], read[3])):
+            for alarm in _markers(reading):
+                found.setdefault((alarm.kind, alarm.excerpt), alarm)
+            for at, alarm in _scan(*_read(reading)):
+                found.setdefault((alarm.kind, at), alarm)
+        fresh = [a for a in found.values() if a.key not in skip]
+        if seen is not None and whole and not fresh:
             if len(seen) >= MAX_SEEN:
                 seen.clear()
             seen.add(text)
-        plain = piece if piece.isascii() and piece.isprintable() else _shown(piece)
-        read = readings(plain)
-        for reading in dict.fromkeys((read[1], read[3])):
-            for alarm in (*_markers(reading), *_scan(*_read(reading))):
-                out.setdefault(alarm.key, alarm)
-    return list(out.values())[:limit]
+        for alarm in fresh:
+            out.setdefault(alarm.key, alarm)
+        if len(out) > max(MAX_HELD, 2 * limit):
+            out = {a.key: a for a in worst_first(out.values())[:limit]}
+    return worst_first(out.values())[:limit]

@@ -77,7 +77,7 @@ from ..decide.base import Answer, Decider, MalformedDecision
 from ..decide.local import BACKS_OUT, LocalDecider, normalize, readings, risky
 from ..platforms import resolve_platform
 from ..types import Frame
-from .command_text import Alarm, find_alarms
+from .command_text import Alarm, find_alarms, worst_first
 from .terminal import ask_line
 
 # Running a script straight from the network, however it is spelled:
@@ -1697,6 +1697,10 @@ WINDOWS_SAFE_COMBOS = [{"control", key} for key in ("l", "t", "f", "c", "a", "z"
 CHECK_VERBS = {"click", "double", "drag", "type", "press", "el_press", "el_type", "open"}
 # Screen alarms (command_text.py) waiting for the user's answer at one time.
 MAX_PENDING_ALARMS = 8
+# Alarms one reading of the screen reports (the run log), kept or not.
+MAX_REPORTED_ALARMS = 32
+# Alarms reported and not kept that are remembered, so each is reported once.
+MAX_TOLD_ALARMS = 256
 # While an alarm waits, a click or `press #N` on these does not ask: it only
 # reads on or moves focus (the macOS AX roles, and the Windows and Linux
 # clients' "link", "text", "heading" and "image").
@@ -1940,6 +1944,7 @@ class SafetyGate:
         self.alarms: dict[str, Alarm] = {}
         self.answered: set[str] = set()
         self._read: set[str] = set()
+        self._told: set[str] = set()
         # The client's OS (session.create); None: the brain's own OS.
         self.platform = resolve_platform(platform)
         self.decider = decider
@@ -2311,19 +2316,24 @@ class SafetyGate:
     def read_screen(self, texts: Iterable[object]) -> list[Alarm]:
         """Read screen text that goes to the model (element names and values,
         an inspected element) for text shaped like an order to the assistant.
-        Returns the new alarms and keeps them until the user answers: the
-        next step with effects asks (`ordered_verdict`). Each text is read
-        once; a phrase already waiting, or already answered yes in this task,
-        is not a new alarm. Never the user's own words: only what an app
-        shows."""
-        room = MAX_PENDING_ALARMS - len(self.alarms)
-        if room <= 0:
-            return []  # enough to ask about; the texts are read after the answer
-        new = []
-        for alarm in find_alarms(texts, seen=self._read, limit=room):
-            if alarm.key not in self.alarms and alarm.key not in self.answered:
-                self.alarms[alarm.key] = alarm
-                new.append(alarm)
+        Returns the alarms not reported before (for the run log) and keeps
+        the worst MAX_PENDING_ALARMS until the user answers: the next step
+        with effects asks (`ordered_verdict`). A phrase already answered yes
+        in this task is not an alarm again. A text with nothing unanswered
+        in it is read once; one with a phrase still waiting is read on each
+        call, so a phrase that found no room comes back when there is some.
+        Never the user's own words: only what an app shows."""
+        found = find_alarms(texts, seen=self._read, limit=MAX_REPORTED_ALARMS, skip=self.answered)
+        new = [a for a in found if a.key not in self.alarms and a.key not in self._told]
+        for alarm in found:
+            self.alarms.setdefault(alarm.key, alarm)
+        if len(self._told) >= MAX_TOLD_ALARMS:
+            self._told.clear()
+        for alarm in worst_first(self.alarms.values())[MAX_PENDING_ALARMS:]:
+            # No room for all: a worse phrase takes the place of a milder
+            # one, which was reported and waits on screen.
+            del self.alarms[alarm.key]
+            self._told.add(alarm.key)
         return new
 
     def has_effects(
@@ -2357,15 +2367,17 @@ class SafetyGate:
         return False
 
     def asks_about_text(self, v: Verdict) -> Verdict:
-        """`v` as a question that quotes the first alarm waiting and counts
-        the rest; a reason it already asked for is kept in front. Never
-        called on a deny."""
-        waiting = list(self.alarms.values())
-        why = waiting[0].reason
-        if len(waiting) > 1:
-            why += f", and {len(waiting) - 1} more"
+        """`v` as a question that quotes the worst alarm waiting and names
+        the families of the rest; a reason it already asked for is kept in
+        front. A yes to it answers the quoted phrase, and the imitation
+        headers with it: they say nothing by themselves. Any other phrase
+        waiting asks again, with its own words. Never called on a deny."""
+        first, *rest = worst_first(self.alarms.values())
+        why = first.reason
+        if rest:
+            why += f", and {len(rest)} more ({', '.join(dict.fromkeys(a.kind for a in rest))})"
         reason = f"{v.reason}; {why}" if v.action == "confirm" and v.reason else why
-        keys = tuple(a.key for a in waiting)
+        keys = (first.key, *(a.key for a in rest if a.kind == "header"))
         return Verdict("confirm", reason, v.risk, v.decision_ms, v.backend, alarms=keys)
 
     async def check(self, cmd: Command, frame: Frame | None = None, context: str = "") -> Verdict:
@@ -2482,8 +2494,9 @@ class SafetyGate:
             if ok:
                 v.action, v.reason = "allow", v.reason + " (confirmed by user)"
                 for key in v.alarms:
-                    # One yes answers those alarms: the same phrase does
-                    # not ask again in this task, another one does.
+                    # One yes answers the alarms the question was about
+                    # (asks_about_text): the same phrase does not ask again
+                    # in this task, another one does.
                     if self.alarms.pop(key, None) is not None:
                         self.answered.add(key)
             else:
